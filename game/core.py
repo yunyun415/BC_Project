@@ -1,65 +1,26 @@
-
-import secrets
+"""核心幾 A 幾 B 規則。"""
 import re
+import secrets
 
 
 def generate_secret():
-    """產生四位數字，數字不可重複。"""
-    digits = secrets.SystemRandom().sample("0123456789", 4)
-    return "".join(digits)
+    return "".join(secrets.SystemRandom().sample("0123456789", 4))
 
 
 def is_valid_number(number):
-    """檢查是否為合法的四位不重複數字。"""
-    if not isinstance(number, str):
-        return False
-
-    if not re.fullmatch(r"[0-9]{4}", number):
-        return False
-
-    if len(set(number)) != 4:
-        return False
-
-    return True
+    return isinstance(number, str) and re.fullmatch(r"[0-9]{4}", number) is not None and len(set(number)) == 4
 
 
 def calculate_ab(secret, guess):
-    """計算猜測結果，回傳 A 和 B。"""
-
     if not is_valid_number(secret):
         raise ValueError("秘密數字格式錯誤")
-
     if not is_valid_number(guess):
         raise ValueError("猜測數字格式錯誤")
-
-    a = 0
-
-    for i in range(4):
-        if secret[i] == guess[i]:
-            a += 1
-
-    common = len(set(secret) & set(guess))
-    b = common - a
-
+    a = sum(x == y for x, y in zip(secret, guess))
+    b = len(set(secret) & set(guess)) - a
     return a, b
 
 
-if __name__ == "__main__":
-    print("===== 幾A幾B核心測試 =====")
-
-    secret = generate_secret()
-    print("隨機產生的秘密數字：", secret)
-
-    print("\n合法性測試：")
-    print("0275：", is_valid_number("0275"))
-    print("1123：", is_valid_number("1123"))
-    print("123：", is_valid_number("123"))
-    print("１２３４：", is_valid_number("１２３４"))
-
-    print("\n幾A幾B測試：")
-    a, b = calculate_ab("0275", "0927")
-    print("秘密數字：0275")
-    print("猜測數字：0927")
-    print(f"結果：{a}A{b}B")
-
-    print("\n===== 測試結束 =====")
+def all_numbers():
+    import itertools
+    return ["".join(p) for p in itertools.permutations("0123456789", 4)]

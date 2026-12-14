@@ -1,10 +1,5 @@
-﻿.venv/
+.venv/
 __pycache__/
 *.py[cod]
-.env
-.env.*
 logs/
-*.log
-.vscode/
-.idea/
-network/server_backup.py
+test_logs/

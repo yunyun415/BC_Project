@@ -1,135 +1,119 @@
 
+"""Fully automatic BC/1.0 AI agent using multi-opponent partition strategy."""
+
 import argparse
-import hashlib
-import itertools
+import queue
 import secrets
 import socket
+import threading
 
+from game.commit_reveal import create_commit
+from game.core import all_numbers, calculate_ab, is_valid_number
 from network.protocol import encode_message, extract_messages
-from game.core import calculate_ab, is_valid_number
 
 
 class AIPlayer:
-
-    def __init__(self, host, port, name):
+    def __init__(self, host, port, name, team="G00", quiet=False):
         self.host = host
         self.port = port
         self.name = name
+        self.team = team
 
         self.secret = "".join(
             secrets.SystemRandom().sample("0123456789", 4)
         )
-
-        self.salt = secrets.token_hex(16)
-        self.commit = hashlib.sha256(
-            f"{self.secret}:{self.salt}".encode("ascii")
-        ).hexdigest()
+        self.salt, self.commit = create_commit(self.secret)
 
         self.sock = None
-        self.buffer = b""
         self.running = True
+        self.quiet = quiet
+        self.buffer = b""
+        self.send_lock = threading.Lock()
 
+        self.pid = None
         self.turn_id = 0
-        self.players = []
+        self.order = []
+
+        self.all = all_numbers()
         self.candidates = {}
 
-        self.all_numbers = [
-            "".join(p)
-            for p in itertools.permutations("0123456789", 4)
-        ]
+        # 最多評估 256 個猜測，控制多人遊戲的計算時間。
+        self.max_guess_candidates = 256
 
-    def send(self, data):
-        self.sock.sendall(encode_message(data))
+    def log(self, *args):
+        if not self.quiet:
+            print(*args, flush=True)
 
-    def connect(self):
-        self.sock = socket.socket(
-            socket.AF_INET,
-            socket.SOCK_STREAM
-        )
+    def send(self, msg):
+        try:
+            with self.send_lock:
+                self.sock.sendall(encode_message(msg))
+            return True
+        except (OSError, ValueError) as exc:
+            self.log("[AI 傳送失敗]", exc)
+            self.running = False
+            return False
 
-        self.sock.connect((self.host, self.port))
-
-        self.send({
-            "type": "HELLO",
-            "protocol": "BC/1.0",
-            "name": self.name,
-            "team": "LOCAL",
-            "kind": "ai"
-        })
-
-        print("[AI] 已連接伺服器")
-        print("[AI] 玩家名稱：", self.name)
-        print("[AI] 秘密數字：", self.secret)
-
-    def receive(self):
+    def receive_one(self):
         while self.running:
             chunk = self.sock.recv(4096)
 
             if not chunk:
-                break
+                return
 
             self.buffer += chunk
             messages, self.buffer = extract_messages(self.buffer)
 
             for message in messages:
-                self.handle_message(message)
+                self.handle(message)
 
-    def handle_message(self, message):
-
-        msg_type = message.get("type")
+    def handle(self, msg):
+        msg_type = msg.get("type")
 
         if msg_type == "WELCOME":
-            print("[AI] 連線成功")
+            self.pid = msg.get("player_id")
 
         elif msg_type == "GAME_START":
-            self.players = message.get("players", [])
+            self.order = msg.get("order", [])
 
+            # 每位對手都有自己的候選秘密數字集合。
             self.candidates = {
-                player: self.all_numbers.copy()
-                for player in self.players
-                if player != self.name
+                pid: self.all.copy()
+                for pid in self.order
+                if pid != self.pid
             }
+
+            self.turn_id = 0
 
             self.send({
                 "type": "COMMIT",
                 "commit": self.commit
             })
 
-            print("[AI] 已送出秘密數字承諾")
-
-        elif msg_type == "COMMITS":
-            print("[AI] 承諾階段完成")
+            self.log("[AI] 遊戲開始，對手數量：", len(self.candidates))
 
         elif msg_type == "TURN":
-            self.turn_id = message.get("turn_id", 0)
+            self.turn_id = msg.get("turn_id", 0)
 
-            if message.get("guesser") == self.name:
-                self.make_guess()
+            if msg.get("guesser") == self.pid:
+                self.guess()
 
         elif msg_type == "GUESS_MADE":
+            if self.pid in msg.get("responders", []):
+                guess = msg.get("guess")
 
-            guess = message.get("guess")
-            responders = message.get("responders", [])
+                if is_valid_number(guess):
+                    a, b = calculate_ab(self.secret, guess)
 
-            if (
-                self.name in responders
-                and is_valid_number(guess)
-            ):
-                a, b = calculate_ab(self.secret, guess)
-
-                self.send({
-                    "type": "FEEDBACK",
-                    "turn_id": message.get("turn_id"),
-                    "a": a,
-                    "b": b
-                })
-
-                print(
-                    f"[AI] 回報 {guess}：{a}A{b}B"
-                )
+                    self.send({
+                        "type": "FEEDBACK",
+                        "turn_id": msg.get("turn_id"),
+                        "a": a,
+                        "b": b
+                    })
 
         elif msg_type == "TURN_RESULT":
-            self.update_candidates(message)
+            self.update(msg)
 
         elif msg_type == "REVEAL_REQUEST":
             self.send({
@@ -138,69 +122,164 @@ class AIPlayer:
                 "salt": self.salt
             })
 
-            print("[AI] 已揭露秘密數字")
+        elif msg_type == "PING":
+            response = {"type": "PONG"}
 
-        elif msg_type == "REVEALED":
-            print(
-                "[AI] 揭露驗證：",
-                message.get("verdict")
-            )
+            if "nonce" in msg:
+                response["nonce"] = msg["nonce"]
+
+            self.send(response)
 
         elif msg_type == "GAME_OVER":
-            print("\n===== AI 遊戲結束 =====")
-            print("結束原因：", message.get("reason"))
-            print("排名：", message.get("ranking"))
-
+            self.log(
+                "[AI] 遊戲結束",
+                msg.get("reason"),
+                msg.get("ranking")
+            )
             self.running = False
 
-        elif msg_type == "PING":
-            self.send({
-                "type": "PONG"
-            })
-
         elif msg_type == "ERROR":
-            print("[AI 錯誤]", message.get("message"))
+            self.log("[AI] 伺服器錯誤", msg)
 
-    def make_guess(self):
+            if msg.get("fatal"):
+                self.running = False
 
-        available = [
-            player
-            for player in self.candidates
-            if self.candidates[player]
+        # 未知訊息類型忽略，以保留協定擴充性。
+
+    def _guess_pool(self, targets):
+        """
+        從所有對手的候選集合建立猜測池。
+        候選過多時，使用固定間隔取樣。
+        """
+
+        union = set()
+
+        for _, candidates in targets:
+            union.update(candidates)
+
+        pool = sorted(union)
+
+        if len(pool) <= self.max_guess_candidates:
+            return pool
+
+        step = len(pool) / self.max_guess_candidates
+
+        sampled = [
+            pool[int(i * step)]
+            for i in range(self.max_guess_candidates)
         ]
 
-        if available:
-            target = min(
-                available,
-                key=lambda player: len(self.candidates[player])
+        return sampled
+
+    def _evaluate_guess(self, guess, targets):
+        """
+        評估一次猜測對所有對手的資訊價值。
+
+        第一優先：
+        降低所有對手的平均預期剩餘候選比例。
+
+        第二優先：
+        降低最難處理對手的最大分區比例。
+
+        第三優先：
+        增加不同回饋結果的種類。
+        """
+
+        expected_remaining = 0.0
+        worst_partition = 0.0
+        total_partitions = 0
+
+        for _, candidates in targets:
+            if not candidates:
+                continue
+
+            partitions = {}
+
+            for secret in candidates:
+                feedback = calculate_ab(secret, guess)
+                partitions[feedback] = (
+                    partitions.get(feedback, 0) + 1
+                )
+
+            count = len(candidates)
+
+            # 預期剩餘候選數量 / 原候選數量。
+            expected = sum(
+                size * size for size in partitions.values()
+            ) / (count * count)
+
+            expected_remaining += expected
+
+            largest = max(partitions.values()) / count
+
+            worst_partition = max(
+                worst_partition,
+                largest
             )
 
-            guess = self.candidates[target][0]
+            total_partitions += len(partitions)
+
+        # 越小越好。
+        return (
+            expected_remaining,
+            worst_partition,
+            -total_partitions
+        )
+
+    def guess(self):
+        targets = [
+            (pid, candidates)
+            for pid, candidates in self.candidates.items()
+            if candidates
+        ]
+
+        if not targets:
+            choice = self.all[0]
 
         else:
-            guess = self.all_numbers[0]
+            pool = self._guess_pool(targets)
+
+            if not pool:
+                choice = self.all[0]
+
+            else:
+                choice = pool[0]
+                best_score = None
+
+                for candidate in pool:
+                    score = self._evaluate_guess(
+                        candidate,
+                        targets
+                    )
+
+                    if best_score is None or score < best_score:
+                        best_score = score
+                        choice = candidate
 
         self.send({
             "type": "GUESS",
             "turn_id": self.turn_id,
-            "guess": guess
+            "guess": choice
         })
 
-        print("[AI] 猜測：", guess)
+        self.log("[AI] 回合", self.turn_id, "猜測", choice)
 
-    def update_candidates(self, message):
+    def update(self, msg):
+        """
+        根據 TURN_RESULT 更新每位對手的候選集合。
+        """
 
-        guesser = message.get("guesser")
-        guess = message.get("guess")
+        guess = msg.get("guess")
 
-        if guesser != self.name:
+        if not is_valid_number(guess):
             return
 
-        for result in message.get("results", []):
+        results = msg.get("results", [])
 
-            player = result.get("player")
+        for result in results:
+            pid = result.get("player")
 
-            if player not in self.candidates:
+            if pid not in self.candidates:
                 continue
 
             a = result.get("a")
@@ -209,28 +288,66 @@ class AIPlayer:
             if type(a) is not int or type(b) is not int:
                 continue
 
-            self.candidates[player] = [
-                number
-                for number in self.candidates[player]
-                if calculate_ab(number, guess) == (a, b)
+            if (
+                a < 0
+                or b < 0
+                or a + b > 4
+                or (a, b) == (3, 1)
+            ):
+                continue
+
+            old_candidates = self.candidates[pid]
+
+            self.candidates[pid] = [
+                secret
+                for secret in old_candidates
+                if calculate_ab(secret, guess) == (a, b)
             ]
 
-            print(
-                f"[AI] {player} 剩餘候選數字："
-                f"{len(self.candidates[player])}"
+            self.log(
+                "[AI] 對手",
+                pid,
+                "候選數量：",
+                len(old_candidates),
+                "->",
+                len(self.candidates[pid])
             )
 
+        # 移除已經不再存活的對手。
+        removed = (
+            msg.get("eliminated", [])
+            + msg.get("forfeited", [])
+            + msg.get("disqualified", [])
+        )
+
+        for pid in removed:
+            self.candidates.pop(pid, None)
+
+        if removed:
+            self.log("[AI] 移除對手：", removed)
+
     def run(self):
-
         try:
-            self.connect()
-            self.receive()
+            self.sock = socket.create_connection(
+                (self.host, self.port),
+                timeout=15
+            )
 
-        except ConnectionRefusedError:
-            print("[AI] 無法連線，請確認伺服器是否啟動")
+            self.sock.settimeout(None)
 
-        except (OSError, ValueError) as error:
-            print("[AI] 連線錯誤：", error)
+            self.send({
+                "type": "HELLO",
+                "protocol": "BC/1.0",
+                "name": self.name,
+                "team": self.team,
+                "kind": "ai",
+                "software": "BC_Project/1.0"
+            })
+
+            self.receive_one()
+
+        except (OSError, ValueError) as exc:
+            self.log("[AI 連線錯誤]", exc)
 
         finally:
             self.running = False
@@ -241,40 +358,27 @@ class AIPlayer:
                 except OSError:
                     pass
 
-            print("[AI] 已結束")
-
 
 def main():
-
     parser = argparse.ArgumentParser(
-        description="幾A幾B AI 玩家"
+        description="BC/1.0 AI 玩家"
     )
 
-    parser.add_argument(
-        "--host",
-        default="127.0.0.1"
-    )
-
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=5055
-    )
-
-    parser.add_argument(
-        "--name",
-        default="AI"
-    )
+    parser.add_argument("--host", required=True)
+    parser.add_argument("--port", type=int, default=5040)
+    parser.add_argument("--name", required=True)
+    parser.add_argument("--team", default="G00")
+    parser.add_argument("--quiet", action="store_true")
 
     args = parser.parse_args()
 
-    ai = AIPlayer(
+    AIPlayer(
         args.host,
         args.port,
-        args.name
-    )
-
-    ai.run()
+        args.name,
+        args.team,
+        args.quiet
+    ).run()
 
 
 if __name__ == "__main__":

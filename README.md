@@ -1,35 +1,83 @@
-﻿# BC_Project - 多人幾A幾B網路對戰系統
+# 幾A幾B多人網路對戰系統
 
-## 專案介紹
+## 一、環境需求
 
-本專題使用 Python 開發多人幾A幾B網路對戰系統，透過 TCP Socket 建立玩家連線，並使用 JSON 傳輸訊息。
+- Python 3.10 以上
+- Windows、macOS 或 Linux
 
-## 已實作功能
+本專案使用 Python 內建套件，不需要另外安裝其他套件。
 
-- 四位不重複數字產生與驗證
-- 幾A幾B結果計算
-- SHA256 Commit-Reveal 驗證
-- TCP Socket 網路連線
-- JSON 通訊協定
-- 真人玩家 Client
-- AI 玩家
-- 多人遊戲流程
-- 玩家淘汰機制
+## 二、啟動方式
 
-## 專案架構
+### 1. 啟動伺服器
 
-```text
-BC_Project/
-├── BC.py
-├── game/
-│   ├── core.py
-│   └── commit_reveal.py
-├── network/
-│   ├── client.py
-│   ├── protocol.py
-│   └── server.py
-├── players/
-│   └── ai.py
-├── requirements.txt
-├── README.md
-└── .gitignore
+打開終端機，進入專案資料夾：
+
+```bash
+python bc.py server
+```
+
+預設使用 Port 5040。
+
+也可以指定玩家人數及 AI 數量：
+
+```bash
+python bc.py server --players 3 --bots 2
+```
+
+這代表總共 3 位玩家，其中 2 位由 AI 控制。
+
+### 2. 玩家加入遊戲
+
+另外開啟一個終端機，輸入：
+
+```bash
+python bc.py client --host 127.0.0.1 --port 5040 --name Player1 --team G01
+```
+
+其他玩家也使用相同方式加入，只要更改玩家名稱即可。
+
+### 3. 使用 AI 玩家
+
+如果要另外啟動 AI，可以輸入：
+
+```bash
+python bc.py ai --host 127.0.0.1 --port 5040 --name AI-1 --team G00
+```
+
+## 三、遊戲操作
+
+1. 遊戲開始時，輸入自己的四位數秘密數字，數字不可重複。
+2. 輪到自己時，輸入四位數猜測。
+3. 其他玩家會依照自己的秘密數字回覆 A 和 B。
+4. A 代表數字和位置都正確。
+5. B 代表數字正確，但位置錯誤。
+6. 猜中 4A0B 即代表猜中對方數字。
+
+如果不想自行輸入秘密數字，直接按 Enter 即可隨機產生。
+
+## 四、常用參數
+
+啟動伺服器時可以使用以下參數：
+
+| 參數 | 說明 |
+|---|---|
+| `--host` | 伺服器 IP |
+| `--port` | 使用的 Port |
+| `--players` | 玩家總人數 |
+| `--bots` | 自動加入的 AI 數量 |
+| `--games` | 遊戲場數，0 代表持續進行 |
+| `--max-turns` | 最大回合數 |
+| `--log-dir` | 遊戲紀錄儲存位置 |
+
+查看完整參數：
+
+```bash
+python bc.py server --help
+```
+
+## 五、遊戲紀錄
+
+每場遊戲結束後，伺服器會產生一份 JSONL 紀錄檔，預設存放於 `logs` 資料夾。
+
+紀錄內容包含訊息時間、收送方向、通訊對象及訊息內容。

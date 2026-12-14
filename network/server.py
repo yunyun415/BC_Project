@@ -1,727 +1,371 @@
-
+"""BC/1.0 authoritative multiplayer server."""
 import argparse
-import socket
-import threading
+import itertools
+import json
+import os
 import queue
+import socket
+import subprocess
+import sys
+import threading
 import time
 import uuid
+from pathlib import Path
 
-from network.protocol import encode_message, extract_messages
-from game.core import is_valid_number, calculate_ab
+from game.core import all_numbers, calculate_ab, is_valid_number
 from game.commit_reveal import verify_reveal
-
-
-HOST = "0.0.0.0"
-PORT = 5040
-
-MIN_PLAYERS = 2
-MAX_PLAYERS = 6
-MAX_TURNS = 120
-
-GUESS_TIMEOUT = 60
-FEEDBACK_TIMEOUT = 60
-COMMIT_TIMEOUT = 30
-REVEAL_TIMEOUT = 15
-MAX_SKIPS = 3
+from network.protocol import encode_message, extract_messages
 
 
 class GameServer:
+    def __init__(self, host="0.0.0.0", port=5040, player_count=2, bot_count=0,
+                 log_dir="logs", games=1, guess_timeout=60, feedback_timeout=60,
+                 commit_timeout=30, reveal_timeout=15, max_turns=120, max_skips=3):
+        if type(player_count) is not int or not 2 <= player_count <= 6:
+            raise ValueError("--players 必須介於 2 到 6")
+        if type(bot_count) is not int or not 0 <= bot_count <= player_count:
+            raise ValueError("--bots 必須介於 0 到 --players")
+        if type(games) is not int or games < 0:
+            raise ValueError("--games 必須大於或等於 0")
+        for key, value in {"guess_timeout": guess_timeout, "feedback_timeout": feedback_timeout,
+                           "commit_timeout": commit_timeout, "reveal_timeout": reveal_timeout}.items():
+            if not isinstance(value, (int, float)) or isinstance(value, bool) or value <= 0:
+                raise ValueError(f"{key} 必須大於 0")
+        if type(max_turns) is not int or max_turns < 1 or type(max_skips) is not int or max_skips < 1:
+            raise ValueError("max-turns 與 max-skips 必須是正整數")
+        self.host, self.port = host, port
+        self.player_count, self.bot_count, self.games = player_count, bot_count, games
+        self.timeouts = {"guess_timeout": float(guess_timeout), "feedback_timeout": float(feedback_timeout),
+                         "commit_timeout": float(commit_timeout), "reveal_timeout": float(reveal_timeout),
+                         "max_turns": max_turns, "max_skips": max_skips}
+        self.log_dir = Path(log_dir)
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        self.all = all_numbers()
+        self.stop_event = threading.Event()
+        self._new_game_state()
 
-    def __init__(self, host=HOST, port=PORT, player_count=2):
-        if not MIN_PLAYERS <= player_count <= MAX_PLAYERS:
-            raise ValueError("玩家人數必須介於 2 到 6 人")
-
-        self.host = host
-        self.port = port
-        self.player_count = player_count
-
-        self.server_socket = None
-        self.players = []
+    def _new_game_state(self):
         self.running = True
-        self.worker_threads = []
-
         self.game_id = str(uuid.uuid4())
         self.turn_id = 0
+        self.players = []
+        self.worker_threads = []
+        self.bot_processes = []
+        self.server_socket = None
+        self.log_lock = threading.Lock()
+        self.log_file = open(self.log_dir / f"{self.game_id}.jsonl", "w", encoding="utf-8", newline="\n")
 
-    # 傳送訊息
-    def send(self, player, data):
+    def _log(self, direction, player, msg):
+        addr = player.get("address", ("unknown", 0)) if player else ("unknown", 0)
+        peer = player.get("player_id") or f"{addr[0]}:{addr[1]}"
+        record = {"ts": time.time(), "dir": direction, "peer": peer, "msg": msg}
+        with self.log_lock:
+            if not self.log_file.closed:
+                self.log_file.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
+                self.log_file.flush()
+
+    def send(self, player, msg):
+        if not player or player.get("closed"):
+            return False
         try:
-            player["socket"].sendall(encode_message(data))
+            data = encode_message(msg)
+            with player["send_lock"]:
+                player["socket"].sendall(data)
+            self._log("send", player, msg)
             return True
-        except OSError:
+        except (OSError, ValueError):
+            player["disconnected"] = True
             return False
 
-    # 廣播訊息
-    def broadcast(self, data):
-        for player in self.players:
-            if player["socket"] is not None:
-                self.send(player, data)
+    def broadcast(self, msg):
+        for p in list(self.players):
+            if p.get("hello") and not p.get("closed"):
+                self.send(p, msg)
 
-    # 接收玩家訊息的背景執行緒
-    def receive_worker(self, player):
-        buffer = b""
+    def _error(self, p, code, message, fatal=False):
+        p["errors"] += 1
+        self.send(p, {"type": "ERROR", "code": code, "message": message, "fatal": bool(fatal)})
+        if fatal or p["errors"] > 20:
+            if p["errors"] > 20:
+                self.send(p, {"type": "ERROR", "code": "TOO_MANY_ERRORS", "message": "錯誤次數超過 20 次", "fatal": True})
+            p["disconnected"] = True
+            try: p["socket"].shutdown(socket.SHUT_RDWR)
+            except OSError: pass
 
+    def _recv_worker(self, p):
+        buf = b""
         try:
-            while self.running:
-                chunk = player["socket"].recv(4096)
-
-                if not chunk:
-                    break
-
-                buffer += chunk
-                messages, buffer = extract_messages(buffer)
-
-                for message in messages:
-                    player["inbox"].put(message)
-
-        except (OSError, ValueError):
+            while self.running and not p["closed"]:
+                chunk = p["socket"].recv(4096)
+                if not chunk: break
+                buf += chunk
+                msgs, buf = extract_messages(buf)
+                for msg in msgs:
+                    self._log("recv", p, msg)
+                    p["inbox"].put(msg)
+        except ValueError:
+            self._log("recv", p, {"raw": buf.decode("utf-8", errors="replace")})
+            self._error(p, "BAD_FIELD", "無法解析訊息", True)
+        except OSError:
             pass
-
         finally:
-            player["inbox"].put(None)
+            p["disconnected"] = True
+            p["inbox"].put(None)
 
-    # 等待指定玩家傳送指定訊息
-    def wait_message(self, player, expected_type, timeout=60):
-
+    def _next_message(self, p, timeout):
         deadline = time.monotonic() + timeout
-
-        while self.running:
-            remaining = deadline - time.monotonic()
-
-            if remaining <= 0:
+        while self.running and time.monotonic() < deadline:
+            if p.get("disconnected"):
                 return None
-
-            try:
-                message = player["inbox"].get(timeout=remaining)
-            except queue.Empty:
-                return None
-
-            if message is None:
-                return None
-
-            msg_type = message.get("type")
-
-            if msg_type == "PING":
-                self.send(player, {"type": "PONG"})
+            try: msg = p["inbox"].get(timeout=min(0.2, max(0.01, deadline-time.monotonic())))
+            except queue.Empty: continue
+            if msg is None: return None
+            typ = msg.get("type")
+            if typ == "PING":
+                self.send(p, {"type": "PONG", **({"nonce": msg["nonce"]} if "nonce" in msg else {})}); continue
+            if typ == "PONG": continue
+            if typ == "CHAT":
+                text = msg.get("text")
+                if isinstance(text, str) and 1 <= len(text) <= 200 and not any(ord(c)<32 for c in text):
+                    self.broadcast({"type": "CHAT", "from": p["name"], "text": text})
+                else: self._error(p, "INVALID_VALUE", "CHAT text 格式錯誤")
                 continue
-
-            if msg_type == "PONG":
-                continue
-
-            if msg_type == "CHAT":
-                text = message.get("message", "")
-
-                if isinstance(text, str):
-                    self.broadcast({
-                        "type": "CHAT",
-                        "from": player["name"],
-                        "text": text[:200]
-                    })
-
-                continue
-
-            if msg_type == expected_type:
-                return message
-
-            self.send(player, {
-                "type": "ERROR",
-                "message": "目前不能傳送這種訊息"
-            })
-
+            return msg
         return None
 
-    # 等待玩家連線
+    def _console_start(self, started):
+        if not sys.stdin or not sys.stdin.isatty(): return
+        def read_commands():
+            while self.running and not started.is_set():
+                try: line = sys.stdin.readline()
+                except (OSError, ValueError): return
+                if not line: return
+                if line.strip().lower() == "start" and len([p for p in self.players if p["hello"] and not p["disconnected"]]) >= 2:
+                    started.set(); return
+        threading.Thread(target=read_commands, daemon=True).start()
+
+    def start_bots(self):
+        target_host = "127.0.0.1" if self.host in ("0.0.0.0", "::") else self.host
+        root = Path(__file__).resolve().parent.parent
+        for i in range(1, self.bot_count + 1):
+            cmd = [sys.executable, str(root / "bc.py"), "ai", "--host", target_host,
+                   "--port", str(self.port), "--name", f"BOT-{i}", "--team", "G00", "--quiet"]
+            self.bot_processes.append(subprocess.Popen(cmd, cwd=str(root)))
+
+    def stop_bots(self):
+        for proc in self.bot_processes:
+            if proc.poll() is None: proc.terminate()
+        for proc in self.bot_processes:
+            try: proc.wait(timeout=2)
+            except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+        self.bot_processes.clear()
+
     def accept_players(self):
-
-        print(f"等待 {self.player_count} 位玩家連線...")
-
-        self.server_socket = socket.socket(
-            socket.AF_INET,
-            socket.SOCK_STREAM
-        )
-
-        self.server_socket.setsockopt(
-            socket.SOL_SOCKET,
-            socket.SO_REUSEADDR,
-            1
-        )
-
+        self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.server_socket.bind((self.host, self.port))
         self.server_socket.listen(self.player_count)
-
-        while len(self.players) < self.player_count and self.running:
-
-            conn, address = self.server_socket.accept()
-
-            player = {
-                "socket": conn,
-                "address": address,
-                "name": None,
-                "commit": None,
-                "alive": True,
-                "status": "SURVIVOR",
-                "inbox": queue.Queue(),
-                "history": [],
-                "out_turn": None,
-                "revealed": False
-            }
-
-            self.players.append(player)
-
-            worker = threading.Thread(
-                target=self.receive_worker,
-                args=(player,),
-                daemon=True
-            )
-
-            self.worker_threads.append(worker)
-            worker.start()
-
-            print("[連線]", address)
-
-            message = self.wait_message(
-                player,
-                "HELLO",
-                timeout=10
-            )
-
-            if message is None:
-                self.players.remove(player)
-                conn.close()
+        self.server_socket.settimeout(0.5)
+        self.start_bots()
+        started = threading.Event()
+        self._console_start(started)
+        print(f"等待玩家加入：{self.player_count} 人；輸入 start 可提早開始（至少 2 人）")
+        while self.running and len([p for p in self.players if p["hello"] and not p["disconnected"]]) < self.player_count:
+            try: conn, addr = self.server_socket.accept()
+            except socket.timeout:
+                if started.is_set() and len([p for p in self.players if p["hello"] and not p["disconnected"]]) >= 2: break
                 continue
-
-            name = message.get("name")
-
-            if (
-                not isinstance(name, str)
-                or not name.strip()
-                or len(name) > 20
-            ):
-                self.send(player, {
-                    "type": "ERROR",
-                    "message": "玩家名稱不合法"
-                })
-
-                self.players.remove(player)
-                conn.close()
-                continue
-
+            except OSError: break
+            p = {"socket": conn, "address": addr, "player_id": None, "name": None, "team": "G00", "kind": "human",
+                 "hello": False, "closed": False, "disconnected": False, "inbox": queue.Queue(), "send_lock": threading.Lock(),
+                 "errors": 0, "commit": None, "alive": True, "status": "SURVIVOR", "out_turn": None,
+                 "history": [], "revealed": False, "skips": 0}
+            self.players.append(p)
+            t = threading.Thread(target=self._recv_worker, args=(p,), daemon=True); self.worker_threads.append(t); t.start()
+            hello = self._next_message(p, 10)
+            if not hello or hello.get("type") != "HELLO":
+                self._error(p, "TIMEOUT", "10 秒內未收到 HELLO", True); continue
+            protocol = hello.get("protocol")
+            if not isinstance(protocol, str) or not protocol.startswith("BC/1."):
+                self._error(p, "VERSION_UNSUPPORTED", "不支援的協定版本", True); continue
+            name, team, kind = hello.get("name"), hello.get("team", "G00"), hello.get("kind")
+            if not isinstance(name, str) or not 1 <= len(name.strip()) <= 20 or not isinstance(team, str) or not team or kind not in ("human", "ai"):
+                self._error(p, "BAD_FIELD", "HELLO 欄位錯誤", True); continue
             name = name.strip()
-
-            if message.get("protocol") != "BC/1.0":
-                self.send(player, {
-                    "type": "ERROR",
-                    "message": "協定版本不支援"
-                })
-
-                self.players.remove(player)
-                conn.close()
-                continue
-
-            if any(
-                p["name"] == name
-                for p in self.players
-                if p is not player
-            ):
-                self.send(player, {
-                    "type": "ERROR",
-                    "message": "玩家名稱重複"
-                })
-
-                self.players.remove(player)
-                conn.close()
-                continue
-
-            player["name"] = name
-
-            self.send(player, {
-                "type": "WELCOME",
-                "player_id": f"p{len(self.players)}",
-                "protocol": "BC/1.0"
-            })
-
-            print("[加入]", name)
-
+            if any(q["hello"] and q["name"] == name for q in self.players):
+                self._error(p, "NAME_TAKEN", "玩家名稱重複", True); continue
+            p.update(name=name, team=team, kind=kind, hello=True, player_id=f"p{len([x for x in self.players if x['hello']])+1}")
+            self.send(p, {"type": "WELCOME", "protocol": "BC/1.0", "player_id": p["player_id"], "server": "BC_Project/1.0"})
+            self.broadcast_lobby()
+            print(f"[加入] {name} ({p['player_id']})")
         if self.server_socket:
-            self.server_socket.close()
+            try: self.server_socket.close()
+            except OSError: pass
             self.server_socket = None
+        self.players = [p for p in self.players if p["hello"]]
 
-    # 承諾階段
+    def broadcast_lobby(self):
+        self.broadcast({"type": "LOBBY", "players": [{"id":p["player_id"],"name":p["name"],"team":p["team"],"kind":p["kind"]} for p in self.players if p["hello"] and not p["disconnected"]], "min_players":2,"max_players":self.player_count})
+
     def commit_phase(self):
+        order = self.players[:]
+        # randomize turn order for fairness
+        import secrets
+        secrets.SystemRandom().shuffle(order)
+        self.order = order
+        self.broadcast({"type":"GAME_START", "game_id":self.game_id,
+                        "players":[{"id":p["player_id"],"name":p["name"],"team":p["team"],"kind":p["kind"]} for p in order],
+                        "order":[p["player_id"] for p in order], "rules":self.timeouts})
+        for p in order:
+            msg = self._next_message(p, self.timeouts["commit_timeout"])
+            commit = msg.get("commit") if msg and msg.get("type")=="COMMIT" else None
+            if not isinstance(commit,str) or len(commit)!=64 or any(c not in "0123456789abcdef" for c in commit):
+                p["alive"] = False; p["status"] = "FORFEIT"; p["out_turn"] = 0
+            else: p["commit"] = commit
+        active = [p for p in order if p["commit"] and p["alive"]]
+        self.broadcast({"type":"COMMITS", "order":[p["player_id"] for p in active], "commits":{p["player_id"]:p["commit"] for p in active}})
+        return len(active) >= 2
 
-        print("\n===== 承諾階段 =====")
+    def _reveal(self, p, reason):
+        if p["revealed"] or not p["commit"]: return
+        self.send(p, {"type":"REVEAL_REQUEST", "reason":reason})
+        msg = None if p.get("disconnected") else self._next_message(p, self.timeouts["reveal_timeout"])
+        secret = msg.get("secret") if msg and msg.get("type")=="REVEAL" else None
+        salt = msg.get("salt") if msg and msg.get("type")=="REVEAL" else None
+        bad = []
+        if msg is None or msg.get("type") != "REVEAL": verdict = "NO_REVEAL"
+        elif not verify_reveal(secret, salt, p["commit"]): verdict = "BAD_COMMIT"
+        else:
+            for h in p["history"]:
+                if calculate_ab(secret, h["guess"]) != (h["a"], h["b"]): bad.append(h["turn_id"])
+            verdict = "INCONSISTENT" if bad else "OK"
+        if verdict != "OK": p["status"]="DQ"; p["alive"]=False
+        p["revealed"] = True
+        self.broadcast({"type":"REVEALED", "player":p["player_id"], "secret":secret if verdict=="OK" else None,
+                        "salt":salt if verdict=="OK" else None, "verdict":verdict, "bad_turns":bad})
 
-        self.broadcast({
-            "type": "GAME_START",
-            "game_id": self.game_id,
-            "players": [p["name"] for p in self.players],
-            "max_turns": MAX_TURNS
-        })
+    def _valid_feedback(self, msg, turn):
+        a,b = msg.get("a"),msg.get("b")
+        return msg.get("turn_id")==turn and type(a) is int and type(b) is int and 0<=a<=4 and 0<=b<=4 and a+b<=4 and (a,b)!=(3,1)
 
-        for player in self.players:
-
-            message = self.wait_message(
-                player,
-                "COMMIT",
-                timeout=30
-            )
-
-            if message is None:
-                print("[承諾失敗]", player["name"])
-                player["alive"] = False
-                player["status"] = "FORFEIT"
-                continue
-
-            commit = message.get("commit")
-
-            if (
-                not isinstance(commit, str)
-                or len(commit) != 64
-                or any(c not in "0123456789abcdef" for c in commit)
-            ):
-                print("[承諾格式錯誤]", player["name"])
-                player["alive"] = False
-                player["status"] = "DQ"
-                continue
-
-            player["commit"] = commit
-
-            print("[已收到承諾]", player["name"])
-
-        valid_players = [
-            p for p in self.players
-            if p["commit"] is not None and p["alive"]
-        ]
-
-        self.broadcast({
-            "type": "COMMITS",
-            "commits": {
-                p["name"]: p["commit"]
-                for p in self.players
-                if p["commit"] is not None
-            }
-        })
-
-        return len(valid_players) >= MIN_PLAYERS
-
-    # 驗證玩家揭露的秘密數字
-    def reveal_player(self, player, reason):
-
-        if player["revealed"]:
-            return
-
-        self.send(player, {
-            "type": "REVEAL_REQUEST",
-            "reason": reason
-        })
-
-        message = self.wait_message(
-            player,
-            "REVEAL",
-            timeout=REVEAL_TIMEOUT
-        )
-
-        secret = None
-        salt = None
-        verdict = "NO_REVEAL"
-        bad_turns = []
-
-        if message is not None:
-
-            secret = message.get("secret")
-            salt = message.get("salt")
-
-            valid_commit = verify_reveal(
-                secret,
-                salt,
-                player["commit"]
-            )
-
-            if valid_commit:
-                verdict = "OK"
-
-                # 檢查玩家過去回報是否一致
-                for record in player["history"]:
-                    actual = calculate_ab(
-                        secret,
-                        record["guess"]
-                    )
-
-                    if actual != (record["a"], record["b"]):
-                        bad_turns.append(record["turn_id"])
-
-                if bad_turns:
-                    verdict = "INCONSISTENT"
-
-            else:
-                verdict = "BAD_COMMIT"
-
-        if verdict != "OK":
-            player["alive"] = False
-            player["status"] = "DQ"
-
-        player["revealed"] = True
-
-        self.broadcast({
-            "type": "REVEALED",
-            "player": player["name"],
-            "secret": secret if verdict == "OK" else None,
-            "salt": salt if verdict == "OK" else None,
-            "verdict": verdict,
-            "bad_turns": bad_turns
-        })
-
-        print("[揭露驗證]", player["name"], verdict)
-
-    # 遊戲猜數字階段
     def play_phase(self):
-
-        print("\n===== 遊戲開始 =====")
-
-        current_index = 0
-
-        while self.turn_id < MAX_TURNS and self.running:
-
-            alive = [
-                p for p in self.players
-                if p["alive"]
-            ]
-
-            if len(alive) <= 1:
-                break
-
-            # 從原始玩家順序中找到下一位存活玩家
+        active_order = self.order[:]
+        idx = 0
+        while self.turn_id < self.timeouts["max_turns"] and sum(p["alive"] for p in self.players) > 1:
             guesser = None
-
-            for offset in range(len(self.players)):
-                index = (current_index + offset) % len(self.players)
-                candidate = self.players[index]
-
-                if candidate["alive"]:
-                    guesser = candidate
-                    current_index = (index + 1) % len(self.players)
-                    break
-
-            if guesser is None:
-                break
-
-            responders = [
-                p for p in alive
-                if p is not guesser
-            ]
-
-            self.turn_id += 1
-            turn_id = self.turn_id
-
-            print(
-                f"\n第 {turn_id} 回合，輪到 {guesser['name']}"
-            )
-
-            self.broadcast({
-                "type": "TURN",
-                "turn_id": turn_id,
-                "guesser": guesser["name"],
-                "alive": [p["name"] for p in alive]
-            })
-
-            guess_message = self.wait_message(
-                guesser,
-                "GUESS",
-                timeout=GUESS_TIMEOUT
-            )
-
-            if guess_message is None:
-
-                print("[猜測逾時或玩家離線]", guesser["name"])
-
-                guesser["alive"] = False
-                guesser["status"] = "FORFEIT"
-                guesser["out_turn"] = turn_id
-
-                self.reveal_player(guesser, "FORFEIT")
-
+            for _ in range(len(active_order)):
+                p = active_order[idx % len(active_order)]; idx += 1
+                if p["alive"]: guesser=p; break
+            if guesser is None: break
+            alive = [p for p in active_order if p["alive"]]
+            responders = [p for p in alive if p is not guesser]
+            self.turn_id += 1; turn = self.turn_id
+            self.broadcast({"type":"TURN", "turn_id":turn, "guesser":guesser["player_id"], "alive":[p["player_id"] for p in alive]})
+            gmsg = self._next_message(guesser, self.timeouts["guess_timeout"])
+            guess = gmsg.get("guess") if gmsg and gmsg.get("type")=="GUESS" else None
+            if not gmsg or gmsg.get("type")!="GUESS" or gmsg.get("turn_id")!=turn or not is_valid_number(guess):
+                guesser["skips"] += 1
+                if guesser["skips"] >= self.timeouts["max_skips"] or guesser["disconnected"]:
+                    guesser["alive"] = False; guesser["status"]="FORFEIT"; guesser["out_turn"]=turn
+                    self._reveal(guesser,"FORFEIT")
+                self.broadcast({"type":"TURN_RESULT","turn_id":turn,"guesser":guesser["player_id"],"guess":None,"skipped":True,"results":[],"eliminated":[],"forfeited":[p["player_id"] for p in self.players if p["status"]=="FORFEIT"],"disqualified":[p["player_id"] for p in self.players if p["status"]=="DQ"]})
                 continue
-
-            guess = guess_message.get("guess")
-
-            if (
-                guess_message.get("turn_id") != turn_id
-                or not is_valid_number(guess)
-            ):
-                self.send(guesser, {
-                    "type": "ERROR",
-                    "message": "猜測格式或回合編號錯誤"
-                })
-
-                # 非法猜測不消耗回合，重新等待
-                self.turn_id -= 1
-                current_index = self.players.index(guesser)
-                continue
-
-            print("[猜測]", guesser["name"], guess)
-
-            self.broadcast({
-                "type": "GUESS_MADE",
-                "turn_id": turn_id,
-                "guesser": guesser["name"],
-                "guess": guess,
-                "responders": [p["name"] for p in responders]
-            })
-
-            results = []
-
-            for player in responders:
-
-                feedback = self.wait_message(
-                    player,
-                    "FEEDBACK",
-                    timeout=FEEDBACK_TIMEOUT
-                )
-
-                if feedback is None:
-
-                    print("[回報逾時或玩家離線]", player["name"])
-
-                    player["alive"] = False
-                    player["status"] = "FORFEIT"
-                    player["out_turn"] = turn_id
-
-                    self.reveal_player(player, "FORFEIT")
-                    continue
-
-                a = feedback.get("a")
-                b = feedback.get("b")
-
-                if (
-                    feedback.get("turn_id") != turn_id
-                    or type(a) is not int
-                    or type(b) is not int
-                    or a < 0
-                    or b < 0
-                    or a + b > 4
-                    or (a, b) == (3, 1)
-                ):
-                    self.send(player, {
-                        "type": "ERROR",
-                        "message": "回報格式錯誤"
-                    })
-
-                    player["alive"] = False
-                    player["status"] = "DQ"
-                    player["out_turn"] = turn_id
-
-                    self.reveal_player(player, "DISQUALIFIED")
-                    continue
-
-                player["history"].append({
-                    "turn_id": turn_id,
-                    "guess": guess,
-                    "a": a,
-                    "b": b
-                })
-
-                results.append({
-                    "player": player["name"],
-                    "a": a,
-                    "b": b
-                })
-
-                if (a, b) == (4, 0):
-
-                    player["alive"] = False
-                    player["status"] = "GUESSED"
-                    player["out_turn"] = turn_id
-
-                    print("[玩家淘汰]", player["name"])
-
-                    # 被猜中的玩家立即揭露
-                    self.reveal_player(player, "ELIMINATED")
-
-            self.broadcast({
-                "type": "TURN_RESULT",
-                "turn_id": turn_id,
-                "guesser": guesser["name"],
-                "guess": guess,
-                "skipped": False,
-                "results": results,
-                "eliminated": [
-                    p["name"]
-                    for p in self.players
-                    if p["status"] == "GUESSED"
-                ],
-                "forfeited": [
-                    p["name"]
-                    for p in self.players
-                    if p["status"] == "FORFEIT"
-                ],
-                "disqualified": [
-                    p["name"]
-                    for p in self.players
-                    if p["status"] == "DQ"
-                ]
-            })
-
+            guesser["skips"] = 0
+            self.broadcast({"type":"GUESS_MADE","turn_id":turn,"guesser":guesser["player_id"],"guess":guess,"responders":[p["player_id"] for p in responders]})
+            feedbacks = []
+            # Collect all responses before revealing any response to anyone.
+            for p in responders:
+                msg = self._next_message(p, self.timeouts["feedback_timeout"])
+                if msg and msg.get("type")=="FEEDBACK" and self._valid_feedback(msg,turn):
+                    a,b=msg["a"],msg["b"]
+                    p["history"].append({"turn_id":turn,"guess":guess,"a":a,"b":b})
+                    feedbacks.append((p,a,b))
+                else:
+                    p["alive"]=False; p["status"]="FORFEIT"; p["out_turn"]=turn
+                    self._reveal(p,"FORFEIT")
+            results=[]; eliminated=[]; dqs=[]
+            for p,a,b in feedbacks:
+                # Public consistency check against every prior response.
+                candidates = [s for s in self.all if all(calculate_ab(s,h["guess"])==(h["a"],h["b"]) for h in p["history"])]
+                if not candidates:
+                    p["alive"]=False; p["status"]="DQ"; p["out_turn"]=turn; dqs.append(p["player_id"])
+                elif (a,b)==(4,0):
+                    p["alive"]=False; p["status"]="GUESSED"; p["out_turn"]=turn; eliminated.append(p["player_id"])
+                results.append({"player":p["player_id"],"a":a,"b":b})
+            self.broadcast({"type":"TURN_RESULT","turn_id":turn,"guesser":guesser["player_id"],"guess":guess,"skipped":False,"results":results,
+                            "eliminated":eliminated,"forfeited":[p["player_id"] for p in self.players if p["status"]=="FORFEIT"],
+                            "disqualified":[p["player_id"] for p in self.players if p["status"]=="DQ"]})
+            for p in responders:
+                if p["status"] in ("GUESSED","DQ") and not p["revealed"]: self._reveal(p,"ELIMINATED" if p["status"]=="GUESSED" else "DISQUALIFIED")
         return self.turn_id
 
-    # 揭露尚未揭露的玩家
-    def reveal_phase(self):
+    def _ranking(self):
+        cat={"SURVIVOR":0,"GUESSED":1,"FORFEIT":2,"DQ":3}
+        key=lambda p:(cat[p["status"]],0 if p["status"]=="SURVIVOR" else -(p["out_turn"] or 0))
+        ordered=sorted(self.players,key=key)
+        rows=[]
+        for p in ordered:
+            rank=None if p["status"]=="DQ" else 1+sum(key(q)<key(p) for q in ordered if q["status"]!="DQ")
+            rows.append({"player":p["player_id"],"status":p["status"],"out_turn":p["out_turn"],"rank":rank})
+        return rows
 
-        print("\n===== 揭露階段 =====")
+    def finish_game(self):
+        alive=sum(p["alive"] and p["status"]=="SURVIVOR" for p in self.players)
+        reason="LAST_PLAYER" if alive<=1 else "MAX_TURNS" if self.turn_id>=self.timeouts["max_turns"] else "ABORTED"
+        self.broadcast({"type":"GAME_OVER","game_id":self.game_id,"reason":reason,"turns":self.turn_id,"ranking":self._ranking()})
 
-        for player in self.players:
-            if not player["revealed"] and player["commit"] is not None:
-                self.reveal_player(player, "GAME_END")
+    def run_one_game(self):
+        self.accept_players()
+        if len([p for p in self.players if p["hello"] and not p["disconnected"]])<2:
+            print("玩家不足，取消本局"); return
+        if not self.commit_phase():
+            self.broadcast({"type":"GAME_OVER","game_id":self.game_id,"reason":"ABORTED","turns":0,"ranking":self._ranking()}); return
+        self.play_phase()
+        for p in self.players:
+            if p["commit"] and not p["revealed"]: self._reveal(p,"GAME_END")
+        self.finish_game()
 
-    # 遊戲結束
-    def finish_game(self, turns):
-
-        print("\n===== 遊戲結束 =====")
-
-        alive_players = [
-            p for p in self.players
-            if p["alive"] and p["status"] == "SURVIVOR"
-        ]
-
-        if len(alive_players) <= 1:
-            reason = "LAST_PLAYER"
-        elif turns >= MAX_TURNS:
-            reason = "MAX_TURNS"
-        else:
-            reason = "ABORTED"
-
-        ranking = sorted(
-            self.players,
-            key=lambda p: (
-                p["status"] == "DQ",
-                p["status"] == "FORFEIT",
-                p["status"] == "GUESSED",
-                p["out_turn"] if p["out_turn"] is not None else float("inf")
-            )
-        )
-
-        ranking_data = []
-
-        for index, player in enumerate(ranking, start=1):
-
-            ranking_data.append({
-                "player": player["name"],
-                "status": player["status"],
-                "out_turn": player["out_turn"],
-                "rank": index
-            })
-
-        self.broadcast({
-            "type": "GAME_OVER",
-            "game_id": self.game_id,
-            "reason": reason,
-            "turns": turns,
-            "ranking": ranking_data
-        })
-
-        print("結束原因：", reason)
-
-        for item in ranking_data:
-            print(
-                item["rank"],
-                item["player"],
-                item["status"],
-                "淘汰回合：",
-                item["out_turn"]
-            )
-
-    # 關閉伺服器
-    def shutdown(self):
-
-        self.running = False
-
+    def shutdown_game(self):
+        self.running=False
         if self.server_socket:
-            try:
-                self.server_socket.close()
-            except OSError:
-                pass
+            try:self.server_socket.close()
+            except OSError:pass
+        for p in self.players:
+            p["closed"]=True
+            try:p["socket"].shutdown(socket.SHUT_RDWR)
+            except OSError:pass
+            try:p["socket"].close()
+            except OSError:pass
+        for t in self.worker_threads:
+            if t.is_alive():t.join(timeout=1)
+        self.stop_bots()
+        with self.log_lock:
+            if not self.log_file.closed:self.log_file.flush();self.log_file.close()
 
-        for player in self.players:
-
-            try:
-                player["socket"].shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-
-            try:
-                player["socket"].close()
-            except OSError:
-                pass
-
-        for worker in self.worker_threads:
-            if worker.is_alive():
-                worker.join(timeout=2)
-
-        print("伺服器已關閉")
-
-    # 啟動伺服器
     def start(self):
-
+        game_no=0
         try:
-
-            self.accept_players()
-
-            if len(self.players) < MIN_PLAYERS:
-                print("玩家人數不足")
-                return
-
-            if not self.commit_phase():
-                print("有效玩家不足，遊戲無法開始")
-                return
-
-            turns = self.play_phase()
-
-            self.reveal_phase()
-
-            self.finish_game(turns)
-
+            while self.games==0 or game_no<self.games:
+                if game_no: self._new_game_state()
+                game_no+=1
+                print(f"\n========== 第 {game_no} 局 ==========")
+                try:self.run_one_game()
+                except OSError as exc:print("[伺服器錯誤]",exc)
+                finally:self.shutdown_game()
         except KeyboardInterrupt:
-            print("\n伺服器停止")
-
-        except OSError as error:
-            print("[伺服器錯誤]", error)
-
-        finally:
-            self.shutdown()
+            print("\n收到停止指令")
+            if not self.log_file.closed:self.shutdown_game()
+        print("伺服器已結束")
 
 
 def main():
+    ap=argparse.ArgumentParser(description="BC/1.0 幾A幾B伺服器")
+    ap.add_argument("--host",default="0.0.0.0");ap.add_argument("--port",type=int,default=5040)
+    ap.add_argument("--players",type=int,default=2);ap.add_argument("--bots",type=int,default=0)
+    ap.add_argument("--guess-timeout",type=float,default=60);ap.add_argument("--feedback-timeout",type=float,default=60)
+    ap.add_argument("--commit-timeout",type=float,default=30);ap.add_argument("--reveal-timeout",type=float,default=15)
+    ap.add_argument("--max-turns",type=int,default=120);ap.add_argument("--max-skips",type=int,default=3)
+    ap.add_argument("--games",type=int,default=1);ap.add_argument("--log-dir",default="logs")
+    a=ap.parse_args(); GameServer(a.host,a.port,a.players,a.bots,a.log_dir,a.games,a.guess_timeout,a.feedback_timeout,a.commit_timeout,a.reveal_timeout,a.max_turns,a.max_skips).start()
 
-    parser = argparse.ArgumentParser(
-        description="BC/1.0 幾A幾B遊戲伺服器"
-    )
-
-    parser.add_argument(
-        "--host",
-        default=HOST
-    )
-
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=PORT
-    )
-
-    parser.add_argument(
-        "--players",
-        type=int,
-        default=2
-    )
-
-    args = parser.parse_args()
-
-    server = GameServer(
-        host=args.host,
-        port=args.port,
-        player_count=args.players
-    )
-
-    server.start()
-
-
-if __name__ == "__main__":
-    main()
+if __name__=="__main__":main()
